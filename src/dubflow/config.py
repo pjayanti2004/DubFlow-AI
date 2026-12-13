@@ -114,7 +114,6 @@ class RuntimeSettings:
     whisper_initial_prompt: str | None = None
     whisper_vad_parameters: dict[str, Any] | None = None
     max_chunk_seconds: int = 600
-    cleanup_temp_on_success: bool = True
     preserve_source_and_output: bool = True
     tts_voice: str = "en-US-AndrewMultilingualNeural"
     tts_rate: str = "+0%"

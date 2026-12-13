@@ -8,7 +8,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from dubflow.utils.storage import AtomicWriteError, StorageSafetyError, atomic_write_json
+from dubflow.utils.storage import (
+    AtomicWriteError,
+    StorageSafetyError,
+    assert_not_protected,
+    atomic_write_json,
+)
 
 if TYPE_CHECKING:
     from dubflow.config import CachePaths
@@ -175,16 +180,6 @@ def speech_output_protected_dirs(cache_paths: CachePaths) -> tuple[Path, ...]:
     )
 
 
-def _assert_not_protected_target(target_path: Path, protected_dirs: tuple[Path, ...]) -> None:
-    resolved_target = target_path.resolve()
-    for protected in protected_dirs:
-        resolved_protected = protected.resolve()
-        if resolved_target == resolved_protected or resolved_protected in resolved_target.parents:
-            raise StorageSafetyError(
-                f"Refusing to modify protected path '{target_path}' inside '{protected}'."
-            )
-
-
 def _atomic_write_text(
     target_path: Path,
     content: str,
@@ -193,7 +188,7 @@ def _atomic_write_text(
 ) -> Path:
     """Atomically write UTF-8 text via a same-directory temp file and ``os.replace``."""
     if protected_dirs:
-        _assert_not_protected_target(target_path, protected_dirs)
+        assert_not_protected(target_path, protected_dirs)
 
     parent_dir = target_path.parent
     parent_dir.mkdir(parents=True, exist_ok=True)

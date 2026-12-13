@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from dubflow.pipeline.checkpoint import compute_file_sha256
-from dubflow.utils.storage import atomic_write_json
+from dubflow.utils.storage import atomic_write_json, find_existing_ancestor
 
 if TYPE_CHECKING:
     from dubflow.config import CachePaths
@@ -121,6 +121,19 @@ def probe_media(media_path: Path, ffprobe_bin: str | None = None) -> dict[str, A
     return data
 
 
+def parse_ffmpeg_out_time_us(line: str) -> float | None:
+    """Parse an FFmpeg ``-progress`` ``out_time_us=<int>`` line into seconds."""
+    if not line.startswith("out_time_us="):
+        return None
+    raw = line.split("=", 1)[1].strip()
+    if not raw or raw == "N/A":
+        return None
+    try:
+        return max(0.0, int(raw) / 1_000_000.0)
+    except ValueError:
+        return None
+
+
 def _safe_float(value: Any) -> float | None:
     try:
         if value is None or value == "N/A":
@@ -214,19 +227,11 @@ def parse_extracted_audio_metadata(audio_path: Path, probe_data: dict[str, Any])
     )
 
 
-def _existing_ancestor(path: Path) -> Path:
-    resolved = path.resolve()
-    for candidate in (resolved, *resolved.parents):
-        if candidate.exists():
-            return candidate
-    return Path(resolved.anchor or ".")
-
-
 def same_filesystem(src_dir: Path, dst_dir: Path) -> bool:
     """Return True if ``src_dir`` and ``dst_dir`` appear to reside on the same filesystem."""
     try:
-        src_probe = _existing_ancestor(src_dir)
-        dst_probe = _existing_ancestor(dst_dir)
+        src_probe = find_existing_ancestor(src_dir)
+        dst_probe = find_existing_ancestor(dst_dir)
         if src_probe.anchor and dst_probe.anchor:
             if src_probe.anchor.lower() != dst_probe.anchor.lower():
                 return False

@@ -636,7 +636,7 @@ def test_interrupted_checkpoint_write_preserves_prior_chunks(tmp_path: Path, mon
 def test_translation_checkpoints_resume_alignment_and_unaligned_empty(tmp_path: Path) -> None:
     from dubflow.pipeline.speech import process_audio_speech
     from dubflow.pipeline.transcriber import SpeechProgress, WhisperEngine, iter_audio_chunks
-    from dubflow.pipeline.translator import TranslationError, translate_audio_chunks
+    from dubflow.pipeline.translator import TranslationError
 
     paths = CachePaths(root=tmp_path / "DubFlow_Cache")
     paths.ensure_dirs()

@@ -28,11 +28,12 @@ from dubflow.pipeline.metadata import (
     MediaProbeError,
     atomic_install_file,
     parse_extracted_audio_metadata,
+    parse_ffmpeg_out_time_us,
     probe_media,
     resolve_binary,
     same_filesystem,
 )
-from dubflow.utils.storage import require_free_space
+from dubflow.utils.storage import require_free_space, unlink_if_exists
 
 MP4_COPY_COMPATIBLE_CODECS = frozenset({"h264", "hevc", "av1", "mpeg4"})
 
@@ -79,14 +80,6 @@ class SourceVideoInfo:
     resolution: str
     fps: str
     rotation: int | None
-
-
-def _unlink_if_exists(path: Path) -> None:
-    try:
-        if path.exists():
-            path.unlink()
-    except OSError:
-        pass
 
 
 def _safe_float(value: Any) -> float | None:
@@ -236,18 +229,6 @@ def build_ffmpeg_mux_command(
     ]
 
 
-def _parse_out_time_us(line: str) -> float | None:
-    if not line.startswith("out_time_us="):
-        return None
-    raw = line.split("=", 1)[1].strip()
-    if not raw or raw == "N/A":
-        return None
-    try:
-        return max(0.0, int(raw) / 1_000_000.0)
-    except ValueError:
-        return None
-
-
 def _run_ffmpeg_mux(
     cmd: list[str],
     *,
@@ -271,7 +252,7 @@ def _run_ffmpeg_mux(
         if process.stdout is not None:
             for line in process.stdout:
                 stripped = line.strip()
-                processed_s = _parse_out_time_us(stripped)
+                processed_s = parse_ffmpeg_out_time_us(stripped)
                 if processed_s is not None and progress_callback is not None:
                     progress_callback(
                         ExportProgress(
@@ -516,7 +497,7 @@ def export_dubbed_video(
         require_free_space(paths.output, estimated_mp4_bytes, safety_margin_ratio=0.15)
 
     temp_part_mp4 = paths.temp / f"{output_video_path.stem}.part.mp4"
-    _unlink_if_exists(temp_part_mp4)
+    unlink_if_exists(temp_part_mp4)
 
     started = time.perf_counter()
     fallback_used = False
@@ -560,7 +541,7 @@ def export_dubbed_video(
             expected_v_codec = "h264"
 
         if fallback_used:
-            _unlink_if_exists(temp_part_mp4)
+            unlink_if_exists(temp_part_mp4)
             reencode_cmd = build_ffmpeg_mux_command(
                 source_video_path=source_video_path,
                 dubbed_audio_path=dubbed_audio_path,
@@ -594,7 +575,7 @@ def export_dubbed_video(
 
         atomic_install_file(temp_part_mp4, output_video_path)
     finally:
-        _unlink_if_exists(temp_part_mp4)
+        unlink_if_exists(temp_part_mp4)
 
     elapsed = round(time.perf_counter() - started, 3)
     result = ExportResult(

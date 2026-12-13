@@ -18,6 +18,7 @@ from dubflow.pipeline.metadata import (
     build_ffprobe_command,
     ingest_metadata_protected_dirs,
     parse_extracted_audio_metadata,
+    parse_ffmpeg_out_time_us,
     probe_media,
     save_ingest_metadata,
     summarize_probe_streams,
@@ -260,3 +261,34 @@ def test_atomic_install_file_cross_volume_rejects_size_hash_and_copy_failures(
         atomic_install_file(temp_file, final_file)
     assert final_file.read_bytes() == b"PRIOR-FINAL-DATA"
     assert [p.name for p in out_dir.iterdir()] == ["clip.mp4"]
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("out_time_us=5000000", 5.0),
+        ("out_time_us=55658000", 55.658),
+        ("out_time_us=3723450000", 3723.45),  # 1h 02m 03.45s
+        ("out_time_us=7265123456", 7265.123456),  # 2h 01m 05.123456s
+        ("out_time_us=0", 0.0),
+        ("out_time_us=-250000", 0.0),
+        ("out_time_us=  1500000  ", 1.5),
+        ("", None),
+        ("progress=continue", None),
+        ("progress=end", None),
+        ("out_time_us=", None),
+        ("out_time_us=   ", None),
+        ("out_time_us=N/A", None),
+        (" out_time_us=1500000", None),
+        ("out_time_us=abc", None),
+        ("out_time_us=12.5", None),
+        ("out_time_us=01:02:03.450", None),
+        ("out_time=01:02:03.450", None),
+    ],
+)
+def test_parse_ffmpeg_out_time_us_formats_and_edge_cases(line: str, expected: float | None) -> None:
+    result = parse_ffmpeg_out_time_us(line)
+    if expected is None:
+        assert result is None
+    else:
+        assert result == pytest.approx(expected)

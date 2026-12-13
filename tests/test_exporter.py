@@ -636,3 +636,66 @@ def test_export_dubbed_video_two_hour_duration_precision_boundaries(
         assert popen_calls == []
         assert list(paths.output.iterdir()) == []
         assert list(paths.temp.iterdir()) == []
+
+
+def test_export_uses_canonical_progress_parser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dubflow.pipeline import metadata as metadata_mod
+
+    assert exporter.parse_ffmpeg_out_time_us is metadata_mod.parse_ffmpeg_out_time_us
+
+    paths = CachePaths(root=tmp_path / "DubFlow_Cache")
+    paths.ensure_dirs()
+    src_mp4 = paths.downloads / "clip.mp4"
+    dub_wav = paths.audio / "clip.dubbed.wav"
+    src_mp4.write_bytes(b"src")
+    dub_wav.write_bytes(b"wav")
+
+    monkeypatch.setattr(
+        exporter,
+        "probe_media",
+        lambda path, ffprobe_bin=None: (
+            _source_probe(container_dur=10.0, video_stream_dur=10.0)
+            if path == src_mp4
+            else (_wav_probe(duration=10.0) if path == dub_wav else _mp4_probe(duration=10.0))
+        ),
+    )
+
+    seen_progress: list[tuple[float, float]] = []
+
+    class ProgressPopen:
+        def __init__(self, cmd: list[str], **kwargs: object) -> None:
+            self.returncode = 0
+            Path(cmd[-1]).write_bytes(b"mp4-bytes")
+            self.stdout = iter(
+                [
+                    "out_time_us=\n",
+                    "out_time_us=N/A\n",
+                    "out_time_us=bad\n",
+                    "out_time_us=2500000\n",
+                    "out_time_us=5000000\n",
+                    "progress=end\n",
+                ]
+            )
+
+        def communicate(self) -> tuple[str, str]:
+            return ("", "")
+
+    monkeypatch.setattr(subprocess, "Popen", ProgressPopen)
+
+    export_dubbed_video(
+        source_video_path=src_mp4,
+        dubbed_audio_path=dub_wav,
+        base_stem="clip",
+        cache_paths=paths,
+        ffmpeg_bin="ffmpeg",
+        ffprobe_bin="ffprobe",
+        progress_callback=lambda ev: seen_progress.append((ev.processed_seconds, ev.percent)),
+    )
+
+    assert seen_progress == [
+        (2.5, 25.0),
+        (5.0, 50.0),
+        (10.0, 100.0),
+    ]

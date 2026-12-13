@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import json
@@ -25,9 +25,7 @@ else:
 from dubflow.config import CachePaths, RuntimeSettings, get_cache_paths
 from dubflow.pipeline.audio import DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE
 from dubflow.pipeline.checkpoint import (
-    CheckpointCorruptedError,
     CheckpointError,
-    CheckpointNotFoundError,
     CheckpointValidationError,
     JobCheckpoint,
     SourceIdentity,
@@ -60,7 +58,6 @@ from dubflow.pipeline.exporter import (
 )
 from dubflow.pipeline.ingest import ingest_youtube_video
 from dubflow.pipeline.metadata import (
-    ExtractedAudioMetadata,
     IngestResult,
     MediaProbeError,
     VideoDownloadMetadata,
@@ -73,7 +70,6 @@ from dubflow.pipeline.sync_models import SyncResult, SyncSegmentReport
 from dubflow.pipeline.transcriber import (
     DEFAULT_MIN_LANGUAGE_PROBABILITY,
     SpeechProgress,
-    WhisperConfigError,
     validate_whisper_decoder_options,
 )
 from dubflow.pipeline.transcription_models import (
@@ -87,13 +83,13 @@ from dubflow.pipeline.transcription_models import (
 )
 from dubflow.pipeline.tts import (
     TTS_AUDIO_CODEC,
-    TTS_ENGINE_NAME,
     TTSProgress,
+    build_tts_config_fingerprint,
     compute_tts_cache_key,
     synthesize_from_transcript_json,
     validate_normalized_wav,
 )
-from dubflow.pipeline.tts_models import TTSInputError, TTSResult, TTSSegmentResult, load_segments_from_transcript_json
+from dubflow.pipeline.tts_models import TTSResult, TTSSegmentResult
 from dubflow.utils.storage import ensure_within_directory
 
 _LOGGER = logging.getLogger(__name__)
@@ -283,23 +279,6 @@ def compute_pipeline_config_fingerprint(config: PipelineConfig) -> str:
             "export_audio_sample_rate": RuntimeSettings.export_audio_sample_rate,
             "export_audio_channels": RuntimeSettings.export_audio_channels,
             "export_duration_tolerance_seconds": RuntimeSettings.export_duration_tolerance_seconds,
-        },
-    )
-
-
-def _build_tts_stage_fingerprint(config: PipelineConfig) -> str:
-    return compute_config_fingerprint(
-        model_name=config.tts_voice,
-        tts_voice=config.tts_voice,
-        tts_rate=config.tts_rate,
-        tts_pitch=config.tts_pitch,
-        tts_sample_rate=RuntimeSettings.tts_sample_rate,
-        extra={
-            "stage": "tts",
-            "engine": TTS_ENGINE_NAME,
-            "codec": TTS_AUDIO_CODEC,
-            "tts_volume": config.tts_volume,
-            "tts_channels": RuntimeSettings.tts_channels,
         },
     )
 
@@ -774,7 +753,6 @@ def _validate_and_load_speech(
         return None
 
     try:
-        load_segments_from_transcript_json(json_path)
         lang_raw = tr_raw["language_detection"]
         if not isinstance(lang_raw, dict):
             return None
@@ -903,7 +881,7 @@ def _validate_and_load_speech(
             processing_seconds=float(tl_raw.get("processing_seconds", 0.0)),
             limitations=[str(x) for x in (tl_raw.get("limitations") or [])],
         )
-    except (TTSInputError, KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError):
         return None
 
     return SpeechProcessingResult(
@@ -1629,7 +1607,14 @@ def _execute_pipeline(
             file_path=speech_result.json_path,
             include_sha256=True,
         )
-        tts_fingerprint = _build_tts_stage_fingerprint(config)
+        tts_fingerprint = build_tts_config_fingerprint(
+            voice=config.tts_voice,
+            rate=config.tts_rate,
+            volume=config.tts_volume,
+            pitch=config.tts_pitch,
+            sample_rate=RuntimeSettings.tts_sample_rate,
+            channels=RuntimeSettings.tts_channels,
+        )
 
         try:
             tts_result = synthesize_from_transcript_json(

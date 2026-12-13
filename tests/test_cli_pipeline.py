@@ -794,3 +794,57 @@ def test_cli_word_timestamp_defaults_opt_in_backward_compat_and_conflicts(
     assert "Error:" in capsys.readouterr().err
     assert cli.main(["dub", url, "--vad-parameters", "{bad-json"]) == 1
     assert "Error:" in capsys.readouterr().err
+
+
+def test_cli_ui_helpers_preserve_progress_tables_and_noninteractive_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    from rich.console import Console
+    from rich.progress import BarColumn, SpinnerColumn, TaskProgressColumn, TextColumn, TimeElapsedColumn
+
+    buf = io.StringIO()
+    non_interactive = Console(file=buf, width=100, force_terminal=False)
+
+    progress = cli._create_progress(non_interactive)
+    assert progress.console is non_interactive
+    assert [type(col) for col in progress.columns] == [
+        SpinnerColumn,
+        TextColumn,
+        BarColumn,
+        TaskProgressColumn,
+        TextColumn,
+        TimeElapsedColumn,
+    ]
+    assert progress.columns[1].text_format == "[bold blue]{task.description}"  # type: ignore[attr-defined]
+    assert progress.columns[4].text_format == "[dim]{task.fields[detail]}[/dim]"  # type: ignore[attr-defined]
+
+    tbl_fold = cli._create_summary_table("Fold Table")
+    assert tbl_fold.title == "Fold Table"
+    assert tbl_fold.show_header is True
+    assert [c.header for c in tbl_fold.columns] == ["Field", "Value"]
+    assert tbl_fold.columns[0].no_wrap is True
+    assert tbl_fold.columns[1].overflow == "fold"
+
+    tbl_ingest = cli._create_summary_table("Ingest Table", fold_values=False)
+    assert tbl_ingest.columns[1].overflow == "ellipsis"
+
+    paths = CachePaths(root=tmp_path / "DubFlow_Cache")
+    sample = _make_sample_pipeline_result(paths)
+    cli._render_ingest_summary(non_interactive, sample.ingest_result)
+    cli._render_speech_summary(non_interactive, sample.speech_result)
+    cli._render_tts_summary(non_interactive, sample.tts_result)
+    cli._render_sync_summary(non_interactive, sample.sync_result)
+    cli._render_export_summary(non_interactive, sample.export_result)
+    cli._render_pipeline_summary(non_interactive, sample)
+
+    rendered = buf.getvalue()
+    for heading in (
+        "DubFlow AI — Ingest Summary",
+        "DubFlow AI — Transcription & Translation Summary",
+        "DubFlow AI — Text-to-Speech Summary",
+        "DubFlow AI — Audio Synchronization Summary",
+        "DubFlow AI — Final Video Export Summary",
+        "DubFlow AI — Unified Pipeline Summary",
+    ):
+        assert heading in rendered

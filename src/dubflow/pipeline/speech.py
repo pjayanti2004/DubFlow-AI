@@ -23,6 +23,7 @@ from dubflow.pipeline.transcriber import (
 from dubflow.pipeline.transcription_models import (
     SpeechProcessingResult,
     save_speech_outputs,
+    speech_output_protected_dirs,
 )
 from dubflow.pipeline.translator import translate_audio_chunks
 
@@ -160,6 +161,11 @@ def process_audio_speech(
             engine=whisper_engine,
             vad_filter=vad_filter,
             beam_size=beam_size,
+            condition_on_previous_text=decoder_options.condition_on_previous_text,
+            no_repeat_ngram_size=decoder_options.no_repeat_ngram_size,
+            repetition_penalty=decoder_options.repetition_penalty,
+            initial_prompt=decoder_options.initial_prompt,
+            vad_parameters=decoder_options.vad_parameters,
             chunk_checkpoint_dir=chunk_checkpoint_dir,
             job_id=job_id,
             source_identity=shared_source,
@@ -174,4 +180,9 @@ def process_audio_speech(
         transcription=final_transcription,
         translation=translation,
     )
-    return save_speech_outputs(combined, output_dir=paths.transcripts, base_stem=audio_path.stem)
+    return save_speech_outputs(
+        combined,
+        output_dir=paths.transcripts,
+        base_stem=audio_path.stem,
+        protected_dirs=speech_output_protected_dirs(paths),
+    )

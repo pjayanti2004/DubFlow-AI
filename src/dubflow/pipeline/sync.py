@@ -34,7 +34,7 @@ from dubflow.pipeline.sync_models import (
     sync_report_protected_dirs,
 )
 from dubflow.pipeline.tts import TTS_AUDIO_CODEC, validate_normalized_wav
-from dubflow.utils.storage import require_free_space
+from dubflow.utils.storage import require_free_space, unlink_if_exists
 
 STREAM_BLOCK_SECONDS = 5
 _AUDIO_ONLY_EXTENSIONS = frozenset({".wav", ".mp3", ".aac", ".flac", ".ogg", ".opus", ".m4a", ".wma"})
@@ -66,14 +66,6 @@ class _ManifestSegment:
     status: str
     audio_path: Path | None
     duration_seconds: float
-
-
-def _unlink_if_exists(path: Path) -> None:
-    try:
-        if path.exists():
-            path.unlink()
-    except OSError:
-        pass
 
 
 def supports_filter(ffmpeg_bin: str, filter_name: str) -> bool:
@@ -620,7 +612,7 @@ def _stretch_segment_wav(
 
     for try_rb in filter_order:
         filter_name, filter_expr = build_stretch_filter(tempo, use_rubberband=try_rb)
-        _unlink_if_exists(temp_wav)
+        unlink_if_exists(temp_wav)
         cmd = build_ffmpeg_stretch_command(
             input_wav=input_wav,
             output_wav=temp_wav,
@@ -651,7 +643,7 @@ def _stretch_segment_wav(
             return meta.duration_seconds, filter_name
         except MediaProbeError as exc:
             last_error = str(exc)
-            _unlink_if_exists(temp_wav)
+            unlink_if_exists(temp_wav)
 
     raise SyncError(f"FFmpeg time-stretch failed for '{input_wav.name}': {last_error}")
 
@@ -781,7 +773,7 @@ def synchronize_from_tts_manifest(
         )
 
     temp_assembled_wav = paths.temp / f"{output_audio_path.stem}.part.wav"
-    _unlink_if_exists(temp_assembled_wav)
+    unlink_if_exists(temp_assembled_wav)
 
     rubberband_available = use_rubberband and supports_rubberband(ffmpeg_exec)
     atempo_available = supports_filter(ffmpeg_exec, "atempo")
@@ -970,7 +962,7 @@ def synchronize_from_tts_manifest(
                 actual_end_sample = samples_written
 
                 if stretched_temp_wav is not None:
-                    _unlink_if_exists(stretched_temp_wav)
+                    unlink_if_exists(stretched_temp_wav)
 
                 actual_placement_start = round(actual_start_sample / sample_rate, 3)
                 actual_placement_end = round(actual_end_sample / sample_rate, 3)
@@ -1044,12 +1036,12 @@ def synchronize_from_tts_manifest(
             ffprobe_bin=ffprobe_exec,
         )
     except Exception:
-        _unlink_if_exists(temp_assembled_wav)
+        unlink_if_exists(temp_assembled_wav)
         raise
     finally:
-        _unlink_if_exists(temp_assembled_wav)
+        unlink_if_exists(temp_assembled_wav)
         for tmp in temp_segment_files:
-            _unlink_if_exists(tmp)
+            unlink_if_exists(tmp)
 
     elapsed = round(time.perf_counter() - started, 3)
     sync_status = "completed_with_warnings" if (warnings or tail_overflow_seconds > 0.0) else "ok"

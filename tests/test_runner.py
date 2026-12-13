@@ -19,14 +19,11 @@ from dubflow.pipeline import (
     exporter as exporter_mod,
     runner,
     speech as speech_mod,
-    transcriber as transcriber_mod,
     tts as tts_mod,
 )
 from dubflow.pipeline.checkpoint import (
     CheckpointCorruptedError,
     CheckpointValidationError,
-    StageState,
-    build_source_identity,
     compute_file_sha256,
     job_checkpoint_path,
     load_job_checkpoint,
@@ -91,7 +88,7 @@ def _install_probe_mocks(monkeypatch: pytest.MonkeyPatch, *, duration: float = 4
         suffix = media_path.suffix.lower()
         if suffix == ".mp4":
             is_dubbed = "_dubbed" in media_path.stem
-            audio_codec = "aac" if is_dubbed else "aac"
+            audio_codec = "aac"
             audio_sr = "48000" if is_dubbed else "44100"
             audio_ch = 1 if is_dubbed else 2
             return {
@@ -979,7 +976,6 @@ def test_exclusive_job_lock_rejects_same_job_concurrently_allows_other_jobs_and_
     # 4) In-process concurrent acquisition on same job_id also raises JobLockError
     entered = threading.Event()
     release = threading.Event()
-    thread_errors: list[BaseException] = []
 
     def holder() -> None:
         with acquire_job_lock(paths, job_a):
@@ -1254,6 +1250,27 @@ def test_speech_validation_rejects_bad_timestamps_or_modified_optional_files_and
     assert res4.reused_stages == (STAGE_INGEST,)
     assert calls == [STAGE_SPEECH, STAGE_TTS, STAGE_SYNC, STAGE_EXPORT]
 
+    # 4b) Structural transcript validation still rejects malformed segments/types without double parsing:
+    for mutator in (
+        lambda p: p["transcription"].__setitem__("segments", "not-a-list"),
+        lambda p: p["transcription"].__setitem__("segments", ["not-a-dict"]),
+        lambda p: p["transcription"]["segments"][0].pop("index", None),
+        lambda p: p["transcription"]["segments"][0].__setitem__("start", "bad-float"),
+    ):
+        calls.clear()
+        cp = load_job_checkpoint(job_id, paths)
+        assert res4.speech_result.json_path is not None
+        payload_bad = json.loads(res4.speech_result.json_path.read_text(encoding="utf-8"))
+        mutator(payload_bad)
+        res4.speech_result.json_path.write_text(json.dumps(payload_bad), encoding="utf-8")
+        digests = dict(cp.extra["artifact_sha256"])
+        digests["speech_json"] = compute_file_sha256(res4.speech_result.json_path)
+        save_job_checkpoint(replace(cp, extra={**cp.extra, "artifact_sha256": digests}), paths)
+        res_bad = resume_dubbing_pipeline(job_id, cache_paths=paths)
+        assert res_bad.reused_stages == (STAGE_INGEST,)
+        assert calls == [STAGE_SPEECH, STAGE_TTS, STAGE_SYNC, STAGE_EXPORT]
+        res4 = res_bad
+
     # 5) Legitimate empty / no_speech_detected transcript (0-byte TXT/SRT) validates cleanly and reuses!
     paths_empty = CachePaths(root=tmp_path / "Empty_Cache")
     calls_empty: list[str] = []
@@ -1527,3 +1544,33 @@ def test_runner_propagates_custom_and_default_ffmpeg_ffprobe_across_all_stages(
     assert captured[STAGE_SYNC]["ffprobe_bin"] == "C:/custom/ffprobe.exe"
     assert captured[STAGE_EXPORT]["ffmpeg_bin"] == "C:/custom/ffmpeg.exe"
     assert captured[STAGE_EXPORT]["ffprobe_bin"] == "C:/custom/ffprobe.exe"
+
+
+def test_runner_uses_canonical_tts_fingerprint_and_preserves_cache_compatibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert runner.build_tts_config_fingerprint is tts_mod.build_tts_config_fingerprint
+
+    paths = CachePaths(root=tmp_path / "DubFlow_Cache")
+    url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    calls: list[str] = []
+    captured: dict[str, dict[str, object]] = {}
+    _install_mock_pipeline_stages(monkeypatch, paths=paths, calls=calls, captured_kwargs=captured)
+
+    res = run_dubbing_pipeline(url, cache_paths=paths, job_id="tts_fp_default")
+    assert res.status == "completed"
+    default_stage_fp = captured[STAGE_TTS]["config_fingerprint"]
+    assert default_stage_fp == "12eca0fb14176b21248224a8cd55345e5df8990225da45f931feda13a51b8c30"
+
+    custom_cfg = PipelineConfig(tts_voice="en-GB-RyanNeural", tts_rate="+10%", tts_volume="+5%", tts_pitch="+2Hz")
+    run_dubbing_pipeline(url, cache_paths=paths, config=custom_cfg, job_id="tts_fp_custom")
+    custom_stage_fp = captured[STAGE_TTS]["config_fingerprint"]
+    assert custom_stage_fp != default_stage_fp
+    assert custom_stage_fp == tts_mod.build_tts_config_fingerprint(
+        voice=custom_cfg.tts_voice,
+        rate=custom_cfg.tts_rate,
+        volume=custom_cfg.tts_volume,
+        pitch=custom_cfg.tts_pitch,
+        sample_rate=RuntimeSettings.tts_sample_rate,
+        channels=RuntimeSettings.tts_channels,
+    )

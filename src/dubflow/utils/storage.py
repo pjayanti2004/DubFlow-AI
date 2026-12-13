@@ -88,7 +88,17 @@ def ensure_within_directory(path: Path, root_dir: Path) -> Path:
     return resolved_path
 
 
-def _assert_not_protected(target_path: Path, protected_dirs: tuple[Path, ...]) -> None:
+def unlink_if_exists(path: Path) -> None:
+    """Best-effort file removal without raising if missing or locked."""
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def assert_not_protected(target_path: Path, protected_dirs: tuple[Path, ...]) -> None:
+    """Raise ``StorageSafetyError`` if ``target_path`` equals or lies inside ``protected_dirs``."""
     resolved_target = target_path.resolve()
     for protected in protected_dirs:
         resolved_protected = protected.resolve()
@@ -96,6 +106,9 @@ def _assert_not_protected(target_path: Path, protected_dirs: tuple[Path, ...]) -
             raise StorageSafetyError(
                 f"Refusing to modify protected path '{target_path}' inside '{protected}'."
             )
+
+
+_assert_not_protected = assert_not_protected
 
 
 def safe_cleanup_dir(target_dir: Path, protected_dirs: tuple[Path, ...]) -> int:
@@ -106,7 +119,11 @@ def safe_cleanup_dir(target_dir: Path, protected_dirs: tuple[Path, ...]) -> int:
     resolved_target = target_dir.resolve()
     for protected in protected_dirs:
         resolved_protected = protected.resolve()
-        if resolved_target == resolved_protected or resolved_protected in resolved_target.parents:
+        if (
+            resolved_target == resolved_protected
+            or resolved_protected in resolved_target.parents
+            or resolved_target in resolved_protected.parents
+        ):
             raise ValueError(f"Refusing to clean protected directory: {target_dir}")
 
     if not resolved_target.exists():
@@ -131,7 +148,7 @@ def atomic_write_json(
 ) -> Path:
     """Atomically write JSON to ``target_path`` via a same-directory temp file and ``os.replace``."""
     if protected_dirs:
-        _assert_not_protected(target_path, protected_dirs)
+        assert_not_protected(target_path, protected_dirs)
 
     parent_dir = target_path.parent
     parent_dir.mkdir(parents=True, exist_ok=True)
@@ -164,12 +181,16 @@ def atomic_write_json(
         raise AtomicWriteError(f"Atomic JSON write failed for '{target_path}': {exc}") from exc
 
 
-def _find_existing_ancestor(path: Path) -> Path:
+def find_existing_ancestor(path: Path) -> Path:
+    """Return ``path`` if it exists, otherwise its nearest existing ancestor directory."""
     resolved = path.resolve()
     for candidate in (resolved, *resolved.parents):
         if candidate.exists():
             return candidate
     return Path(resolved.anchor or ".")
+
+
+_find_existing_ancestor = find_existing_ancestor
 
 
 def require_free_space(
@@ -187,7 +208,7 @@ def require_free_space(
 
     computed_margin = max(safety_margin_bytes, int(round(estimated_bytes * safety_margin_ratio)))
     required_bytes = estimated_bytes + computed_margin
-    probe_path = _find_existing_ancestor(path)
+    probe_path = find_existing_ancestor(path)
     available_bytes = get_drive_free_bytes(probe_path)
 
     if available_bytes < required_bytes:

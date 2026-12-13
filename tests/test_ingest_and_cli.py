@@ -710,3 +710,67 @@ def test_cli_info_displays_edge_tts_and_cache_paths(
     assert "edge-tts" in out
     assert RuntimeSettings.tts_voice in out
     assert "Piper" not in out
+
+
+def test_ingest_youtube_video_enforces_protected_dirs_on_metadata_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dubflow.pipeline.metadata import ingest_metadata_protected_dirs
+    from dubflow.utils.storage import StorageSafetyError
+
+    paths = CachePaths(root=tmp_path / "DubFlow_Cache")
+    paths.ensure_dirs()
+    downloaded = paths.downloads / "demo.mp4"
+    extracted = paths.audio / "demo.wav"
+    downloaded.write_bytes(b"video")
+    extracted.write_bytes(b"audio")
+
+    recorded_protected: list[tuple[Path, ...]] = []
+    real_save = ingest.save_ingest_metadata
+
+    def spy_save(result, metadata_path, *, protected_dirs=()):
+        recorded_protected.append(protected_dirs)
+        return real_save(result, metadata_path, protected_dirs=protected_dirs)
+
+    monkeypatch.setattr(ingest, "resolve_binary", lambda name, explicit=None: name)
+    monkeypatch.setattr(
+        ingest,
+        "download_video",
+        lambda **kwargs: VideoDownloadMetadata(
+            title="Demo Video",
+            source_url="https://www.youtube.com/watch?v=jNQXAC9IVRw",
+            video_id="jNQXAC9IVRw",
+            duration_seconds=19.0,
+            resolution="640x360",
+            original_audio_info="aac, 44100 Hz, 2 ch",
+            video_path=downloaded,
+        ),
+    )
+    monkeypatch.setattr(
+        ingest,
+        "extract_audio",
+        lambda **kwargs: ExtractedAudioMetadata(
+            audio_path=extracted,
+            duration_seconds=19.0,
+            sample_rate=16000,
+            channels=1,
+            codec="pcm_s16le",
+        ),
+    )
+    monkeypatch.setattr(ingest, "save_ingest_metadata", spy_save)
+
+    res = ingest.ingest_youtube_video("https://www.youtube.com/watch?v=jNQXAC9IVRw", cache_paths=paths)
+    assert res.metadata_path is not None and res.metadata_path.exists()
+    assert recorded_protected == [ingest_metadata_protected_dirs(paths)]
+
+    # Simulate an unsafe metadata target inside Downloads -> protected-dir safeguard blocks overwrite.
+    class UnsafeAudioPaths(CachePaths):
+        @property
+        def audio(self) -> Path:
+            return self.downloads
+
+    unsafe_paths = UnsafeAudioPaths(root=tmp_path / "Unsafe_Cache")
+    unsafe_paths.ensure_dirs()
+    (unsafe_paths.downloads / "demo.mp4").write_bytes(b"video")
+    with pytest.raises(StorageSafetyError, match="protected path"):
+        ingest.ingest_youtube_video("https://www.youtube.com/watch?v=jNQXAC9IVRw", cache_paths=unsafe_paths)

@@ -14,6 +14,7 @@ from dubflow.pipeline.metadata import (
     MediaProbeError,
     atomic_install_file,
     parse_extracted_audio_metadata,
+    parse_ffmpeg_out_time_us,
     probe_media,
     resolve_binary,
     same_filesystem,
@@ -83,18 +84,6 @@ def build_ffmpeg_extract_command(
         "error",
         str(output_audio_path),
     ]
-
-
-def _parse_out_time_us(line: str) -> float | None:
-    if not line.startswith("out_time_us="):
-        return None
-    raw = line.split("=", 1)[1].strip()
-    if not raw or raw == "N/A":
-        return None
-    try:
-        return max(0.0, int(raw) / 1_000_000.0)
-    except ValueError:
-        return None
 
 
 def estimate_extracted_audio_bytes(
@@ -209,7 +198,7 @@ def extract_audio(
         if process.stdout is not None:
             for line in process.stdout:
                 stripped = line.strip()
-                processed_s = _parse_out_time_us(stripped)
+                processed_s = parse_ffmpeg_out_time_us(stripped)
                 if processed_s is not None and progress_callback is not None:
                     percent: float | None = None
                     if expected_duration_seconds and expected_duration_seconds > 0:

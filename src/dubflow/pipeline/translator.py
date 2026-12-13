@@ -6,10 +6,12 @@ import json
 import math
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
+
+from faster_whisper.vad import VadOptions
 
 from dubflow.config import RuntimeSettings
 from dubflow.pipeline.checkpoint import (
@@ -30,7 +32,9 @@ from dubflow.pipeline.transcriber import (
     ModelLoadError,
     SpeechProgress,
     SpeechProgressCallback,
+    WhisperConfigError,
     WhisperEngine,
+    _call_engine_transcribe_chunk,
     _resolve_engine_decoder_options,
 )
 from dubflow.pipeline.transcription_models import (
@@ -443,9 +447,19 @@ def _build_translate_fingerprint(
     source_language: str,
     vad_filter: bool,
     beam_size: int,
+    condition_on_previous_text: bool | None = None,
+    no_repeat_ngram_size: int | None = None,
+    repetition_penalty: float | None = None,
+    initial_prompt: str | None = None,
+    vad_parameters: Mapping[str, Any] | VadOptions | None = None,
 ) -> str:
     decoded = _resolve_engine_decoder_options(
         engine,
+        condition_on_previous_text=condition_on_previous_text,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+        repetition_penalty=repetition_penalty,
+        initial_prompt=initial_prompt,
+        vad_parameters=vad_parameters,
         word_timestamps=False,
         vad_filter=vad_filter,
         inherit_hallucination_threshold=False,
@@ -509,6 +523,11 @@ def translate_audio_chunks(
     *,
     vad_filter: bool = True,
     beam_size: int = RuntimeSettings.whisper_beam_size,
+    condition_on_previous_text: bool | None = None,
+    no_repeat_ngram_size: int | None = None,
+    repetition_penalty: float | None = None,
+    initial_prompt: str | None = None,
+    vad_parameters: Mapping[str, Any] | VadOptions | None = None,
     chunk_checkpoint_dir: Path | None = None,
     job_id: str | None = None,
     source_identity: SourceIdentity | None = None,
@@ -517,6 +536,18 @@ def translate_audio_chunks(
 ) -> tuple[list[TranscriptSegment], TranslationResult]:
     """Generate English translation for transcribed audio and align to original segments."""
     started = time.perf_counter()
+    decoder_options = _resolve_engine_decoder_options(
+        engine,
+        condition_on_previous_text=condition_on_previous_text,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+        repetition_penalty=repetition_penalty,
+        hallucination_silence_threshold=None,
+        initial_prompt=initial_prompt,
+        vad_parameters=vad_parameters,
+        word_timestamps=False,
+        vad_filter=vad_filter,
+        inherit_hallucination_threshold=False,
+    )
     source_lang = transcription.language_detection.language.lower()
 
     if not transcription.segments:
@@ -596,6 +627,11 @@ def translate_audio_chunks(
             source_language=source_lang,
             vad_filter=vad_filter,
             beam_size=beam_size,
+            condition_on_previous_text=decoder_options.condition_on_previous_text,
+            no_repeat_ngram_size=decoder_options.no_repeat_ngram_size,
+            repetition_penalty=decoder_options.repetition_penalty,
+            initial_prompt=decoder_options.initial_prompt,
+            vad_parameters=decoder_options.vad_parameters,
         )
 
     for chunk in chunks:
@@ -649,15 +685,17 @@ def translate_audio_chunks(
             continue
 
         try:
-            raw_segments, _ = engine.transcribe_chunk(
+            raw_segments, _ = _call_engine_transcribe_chunk(
+                engine,
                 chunk.samples,
                 task="translate",
                 language=source_lang,
                 beam_size=beam_size,
                 vad_filter=vad_filter,
                 word_timestamps=False,
+                decoder_options=decoder_options,
             )
-        except ModelLoadError:
+        except (ModelLoadError, WhisperConfigError):
             raise
         except Exception as exc:  # noqa: BLE001
             raise TranslationError(

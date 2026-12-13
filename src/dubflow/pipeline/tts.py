@@ -58,7 +58,12 @@ from dubflow.pipeline.tts_models import (
     save_tts_manifest,
     tts_manifest_protected_dirs,
 )
-from dubflow.utils.storage import atomic_write_json, ensure_within_directory, require_free_space
+from dubflow.utils.storage import (
+    atomic_write_json,
+    ensure_within_directory,
+    require_free_space,
+    unlink_if_exists,
+)
 
 TTS_AUDIO_CODEC = "pcm_s16le"
 TTS_ENGINE_NAME = "edge-tts"
@@ -388,14 +393,6 @@ def verify_edge_voice(
     )
 
 
-def _unlink_if_exists(path: Path) -> None:
-    try:
-        if path.exists():
-            path.unlink()
-    except OSError:
-        pass
-
-
 def estimate_tts_required_bytes(
     segments: list[TranscriptSegment],
     *,
@@ -469,7 +466,7 @@ def _synthesize_and_normalize_segment(
 
         for attempt in range(max_retries + 1):
             attempts_used = attempt + 1
-            _unlink_if_exists(temp_mp3)
+            unlink_if_exists(temp_mp3)
             try:
                 asyncio.run(synthesizer(text, voice, rate, volume, pitch, temp_mp3))
                 if not temp_mp3.exists() or temp_mp3.stat().st_size == 0:
@@ -478,7 +475,7 @@ def _synthesize_and_normalize_segment(
                 break
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
-                _unlink_if_exists(temp_mp3)
+                unlink_if_exists(temp_mp3)
                 if attempt >= max_retries or not _is_retryable_exception(exc):
                     break
                 delay = _compute_retry_delay(
@@ -499,7 +496,7 @@ def _synthesize_and_normalize_segment(
                 raise TTSSynthesisError(msg) from last_exc
             raise TTSInputError(msg) if isinstance(last_exc, TTSInputError) else _FFmpegNormalizationError(msg) from last_exc
 
-        _unlink_if_exists(temp_wav)
+        unlink_if_exists(temp_wav)
         cmd = build_tts_normalize_command(
             input_audio_path=temp_mp3,
             output_wav_path=temp_wav,
@@ -528,8 +525,8 @@ def _synthesize_and_normalize_segment(
             ffprobe_bin=ffprobe_exec,
         )
     finally:
-        _unlink_if_exists(temp_mp3)
-        _unlink_if_exists(temp_wav)
+        unlink_if_exists(temp_mp3)
+        unlink_if_exists(temp_wav)
 
 
 def _cached_segment_result(
@@ -764,7 +761,7 @@ def _resolve_tts_source_identity(
     )
 
 
-def _build_tts_config_fingerprint(
+def build_tts_config_fingerprint(
     *,
     voice: str,
     rate: str,
@@ -773,6 +770,7 @@ def _build_tts_config_fingerprint(
     sample_rate: int,
     channels: int,
 ) -> str:
+    """Compute a deterministic SHA-256 fingerprint for TTS voice, prosody, and WAV format."""
     return compute_config_fingerprint(
         model_name=voice,
         tts_voice=voice,
@@ -787,6 +785,9 @@ def _build_tts_config_fingerprint(
             "tts_channels": channels,
         },
     )
+
+
+_build_tts_config_fingerprint = build_tts_config_fingerprint
 
 
 def _tts_checkpoint_path(chunk_checkpoint_dir: Path, segment_index: int) -> Path:
@@ -966,7 +967,7 @@ def _validate_reusable_segment_audio(
                             ffprobe_bin=ffprobe_exec,
                         )
                     except MediaProbeError:
-                        _unlink_if_exists(final_wav)
+                        unlink_if_exists(final_wav)
                 return None, False
 
             if not final_wav.exists():
@@ -979,7 +980,7 @@ def _validate_reusable_segment_audio(
                     ffprobe_bin=ffprobe_exec,
                 )
             except MediaProbeError:
-                _unlink_if_exists(final_wav)
+                unlink_if_exists(final_wav)
                 return None, False
 
             expected_size = cp_meta.get("file_size_bytes")
@@ -1006,7 +1007,7 @@ def _validate_reusable_segment_audio(
         )
     except MediaProbeError:
         # Never reuse invalid or incomplete cached WAVs; remove only that corrupt file.
-        _unlink_if_exists(final_wav)
+        unlink_if_exists(final_wav)
         return None, False
 
     needs_backfill = chunk_checkpoint_dir is not None
@@ -1129,7 +1130,7 @@ def synthesize_segments(
             transcript_path=transcript_path,
             source_identity=source_identity,
         )
-        resolved_fingerprint = config_fingerprint or _build_tts_config_fingerprint(
+        resolved_fingerprint = config_fingerprint or build_tts_config_fingerprint(
             voice=voice,
             rate=rate,
             volume=volume,

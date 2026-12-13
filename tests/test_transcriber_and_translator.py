@@ -1476,3 +1476,177 @@ def test_stage_3_2_contiguous_span_recovery_and_boundaries() -> None:
         from dubflow.pipeline import runner
 
         runner.ALIGNMENT_STRATEGY_VERSION = orig_ver  # type: ignore[misc]
+
+
+def test_process_audio_speech_enforces_protected_dirs_on_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dubflow.pipeline import speech as speech_mod
+    from dubflow.pipeline.transcription_models import speech_output_protected_dirs
+    from dubflow.utils.storage import StorageSafetyError
+
+    paths = CachePaths(root=tmp_path / "DubFlow_Cache")
+    paths.ensure_dirs()
+    wav_path = paths.audio / "protected_speech.wav"
+    _write_wav(wav_path, seconds=2.0)
+
+    class SimpleModel:
+        def transcribe(self, samples, **kwargs):
+            return iter([FakeSegment(start=0.0, end=1.0, text="Hello")]), FakeInfo("en", 0.99)
+
+    recorded_protected: list[tuple[Path, ...]] = []
+    real_save = speech_mod.save_speech_outputs
+
+    def spy_save(result, output_dir, base_stem, *, protected_dirs=()):
+        recorded_protected.append(protected_dirs)
+        return real_save(result, output_dir, base_stem, protected_dirs=protected_dirs)
+
+    monkeypatch.setattr(speech_mod, "save_speech_outputs", spy_save)
+
+    engine = WhisperEngine(cache_paths=paths, model_factory=lambda *a, **k: SimpleModel())
+    process_audio_speech(wav_path, cache_paths=paths, engine=engine)
+    assert recorded_protected == [speech_output_protected_dirs(paths)]
+
+    class UnsafeTranscriptPaths(CachePaths):
+        @property
+        def transcripts(self) -> Path:
+            return self.downloads
+
+    unsafe_paths = UnsafeTranscriptPaths(root=tmp_path / "Unsafe_Speech_Cache")
+    unsafe_paths.ensure_dirs()
+    unsafe_wav = unsafe_paths.audio / "clip.wav"
+    _write_wav(unsafe_wav, seconds=2.0)
+    unsafe_engine = WhisperEngine(cache_paths=unsafe_paths, model_factory=lambda *a, **k: SimpleModel())
+    with pytest.raises(StorageSafetyError, match="protected path"):
+        process_audio_speech(unsafe_wav, cache_paths=unsafe_paths, engine=unsafe_engine)
+
+
+def test_prebuilt_engine_decoder_overrides_propagate_to_translation_and_preserve_defaults(
+    tmp_path: Path,
+) -> None:
+    import json
+    from dubflow.pipeline.transcriber import WhisperConfigError
+    from dubflow.pipeline.translator import _build_translate_fingerprint
+
+    paths = CachePaths(root=tmp_path / "DubFlow_Cache")
+    paths.ensure_dirs()
+    wav_path = paths.audio / "prebuilt_override.wav"
+    _write_wav(wav_path, seconds=2.0)
+
+    seen_calls: list[dict[str, Any]] = []
+
+    class RecordingModel:
+        def transcribe(self, samples, **kwargs):
+            seen_calls.append(dict(kwargs))
+            if kwargs["task"] == "transcribe":
+                return (
+                    iter(
+                        [
+                            FakeSegment(
+                                start=0.0,
+                                end=1.2,
+                                text="नमस्ते",
+                                words=[FakeWord(start=0.0, end=1.0, word="नमस्ते", probability=0.95)],
+                            )
+                        ]
+                    ),
+                    FakeInfo("hi", 0.97),
+                )
+            return iter([FakeSegment(start=0.0, end=1.2, text="Hello")]), FakeInfo("hi", 0.97)
+
+    # 1) Pre-built default engine with no overrides preserves exact default translation behavior.
+    default_engine = WhisperEngine(cache_paths=paths, model_factory=lambda *a, **k: RecordingModel())
+    process_audio_speech(wav_path, cache_paths=paths, engine=default_engine)
+    _, default_tl_call = seen_calls
+    assert default_tl_call["word_timestamps"] is False
+    assert default_tl_call["condition_on_previous_text"] is False
+    assert default_tl_call["no_repeat_ngram_size"] == 3
+    assert default_tl_call["repetition_penalty"] == pytest.approx(1.1)
+    assert "hallucination_silence_threshold" not in default_tl_call
+    assert "initial_prompt" not in default_tl_call
+    assert "vad_parameters" not in default_tl_call
+
+    # 2) Pre-built engine WITH decoder overrides propagates them to BOTH transcribe & translate,
+    #    updates translate chunk fingerprint, and keeps word_timestamps/HST isolated from translate.
+    seen_calls.clear()
+    ckpt_dir = paths.chunks / "prebuilt_override_job"
+    process_audio_speech(
+        wav_path,
+        cache_paths=paths,
+        engine=default_engine,
+        word_timestamps=True,
+        condition_on_previous_text=True,
+        no_repeat_ngram_size=5,
+        repetition_penalty=1.35,
+        hallucination_silence_threshold=2.0,
+        initial_prompt="Glossary terms",
+        vad_parameters={"threshold": 0.42},
+        chunk_checkpoint_dir=ckpt_dir,
+        job_id="prebuilt_override_job",
+    )
+    tr_call, tl_call = seen_calls
+    assert tr_call["word_timestamps"] is True
+    assert tr_call["hallucination_silence_threshold"] == pytest.approx(2.0)
+    assert tl_call["word_timestamps"] is False
+    assert "hallucination_silence_threshold" not in tl_call
+
+    for call in (tr_call, tl_call):
+        assert call["condition_on_previous_text"] is True
+        assert call["no_repeat_ngram_size"] == 5
+        assert call["repetition_penalty"] == pytest.approx(1.35)
+        assert call["initial_prompt"] == "Glossary terms"
+        assert call["vad_parameters"] == {"threshold": 0.42}
+
+    tl_cp = json.loads((ckpt_dir / "translate_chunk_0000.json").read_text(encoding="utf-8"))
+    base_tl_fp = _build_translate_fingerprint(default_engine, source_language="hi", vad_filter=True, beam_size=5)
+    override_tl_fp = _build_translate_fingerprint(
+        default_engine,
+        source_language="hi",
+        vad_filter=True,
+        beam_size=5,
+        condition_on_previous_text=True,
+        no_repeat_ngram_size=5,
+        repetition_penalty=1.35,
+        initial_prompt="Glossary terms",
+        vad_parameters={"threshold": 0.42},
+    )
+    assert tl_cp["config_fingerprint"] != base_tl_fp
+    assert tl_cp["config_fingerprint"] == override_tl_fp
+
+    # 3) Minimal fake engine compatibility: defaults succeed on translate, explicit non-default override fails closed.
+    class MinimalBilingualFake:
+        model_size = "small"
+        device = "cpu"
+        compute_type = "int8"
+        cache_paths = paths
+
+        def transcribe_chunk(
+            self,
+            samples,
+            *,
+            task: str = "transcribe",
+            language: str | None = None,
+            beam_size: int = 5,
+            vad_filter: bool = True,
+            word_timestamps: bool = False,
+        ):
+            if task == "translate":
+                return [FakeSegment(start=0.0, end=1.0, text="Hello")], FakeInfo("hi", 0.96)
+            return [FakeSegment(start=0.0, end=1.0, text="नमस्ते")], FakeInfo("hi", 0.96)
+
+    minimal_res = process_audio_speech(wav_path, cache_paths=paths, engine=MinimalBilingualFake())
+    assert minimal_res.transcription.segments[0].english_text == "Hello"
+
+    tr = transcribe_audio_chunks(
+        iter_audio_chunks(wav_path, max_chunk_seconds=10),
+        audio_path=wav_path,
+        total_duration_seconds=2.0,
+        engine=MinimalBilingualFake(),
+    )
+    with pytest.raises(WhisperConfigError, match="does not accept non-default"):
+        translate_audio_chunks(
+            iter_audio_chunks(wav_path, max_chunk_seconds=10),
+            transcription=tr,
+            engine=MinimalBilingualFake(),
+            no_repeat_ngram_size=5,
+        )

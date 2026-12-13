@@ -521,10 +521,32 @@ def _format_duration(seconds: float | None) -> str:
     return f"{minutes:02d}:{secs:02d} ({seconds:.2f}s)"
 
 
-def _render_ingest_summary(console: Console, result: IngestResult) -> None:
-    table = Table(title="DubFlow AI — Ingest Summary", show_header=True)
+def _create_progress(console: Console) -> Progress:
+    """Create the shared Rich progress bar layout used across CLI commands."""
+    return Progress(
+        SpinnerColumn(),
+        TextColumn("[bold blue]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        TextColumn("[dim]{task.fields[detail]}[/dim]"),
+        TimeElapsedColumn(),
+        console=console,
+    )
+
+
+def _create_summary_table(title: str, *, fold_values: bool = True) -> Table:
+    """Create a 2-column Field/Value summary table with consistent styling."""
+    table = Table(title=title, show_header=True)
     table.add_column("Field", style="cyan", no_wrap=True)
-    table.add_column("Value", style="white")
+    if fold_values:
+        table.add_column("Value", style="white", overflow="fold")
+    else:
+        table.add_column("Value", style="white")
+    return table
+
+
+def _render_ingest_summary(console: Console, result: IngestResult) -> None:
+    table = _create_summary_table("DubFlow AI — Ingest Summary", fold_values=False)
 
     table.add_row("Title", result.video.title)
     table.add_row("Source URL", result.video.source_url)
@@ -562,15 +584,7 @@ def _run_ingest(
 ) -> int:
     paths = get_cache_paths()
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[bold blue]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        TextColumn("[dim]{task.fields[detail]}[/dim]"),
-        TimeElapsedColumn(),
-        console=console,
-    ) as progress:
+    with _create_progress(console) as progress:
         dl_task = progress.add_task("Downloading video...", total=None, detail="")
         extract_task = progress.add_task(
             "Extracting 16 kHz mono audio...",
@@ -632,9 +646,7 @@ def _render_speech_summary(console: Console, result: SpeechProcessingResult) -> 
     lang = tr.language_detection
     prob_str = f" ({lang.language_probability:.2%})" if lang.language_probability is not None else ""
 
-    table = Table(title="DubFlow AI — Transcription & Translation Summary", show_header=True)
-    table.add_column("Field", style="cyan", no_wrap=True)
-    table.add_column("Value", style="white", overflow="fold")
+    table = _create_summary_table("DubFlow AI — Transcription & Translation Summary")
 
     table.add_row("Audio Input", str(tr.audio_path))
     table.add_row("Audio Duration", _format_duration(tr.duration_seconds))
@@ -686,15 +698,7 @@ def _run_transcribe(args: argparse.Namespace, console: Console, err_console: Con
 
     paths = get_cache_paths()
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[bold blue]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        TextColumn("[dim]{task.fields[detail]}[/dim]"),
-        TimeElapsedColumn(),
-        console=console,
-    ) as progress:
+    with _create_progress(console) as progress:
         tr_task = progress.add_task("Transcribing speech...", total=100.0, detail="")
         tl_task = progress.add_task("Translating to English...", total=100.0, start=False, detail="")
         tl_started = False
@@ -760,9 +764,7 @@ def _run_transcribe(args: argparse.Namespace, console: Console, err_console: Con
 
 
 def _render_tts_summary(console: Console, result: TTSResult) -> None:
-    table = Table(title="DubFlow AI — Text-to-Speech Summary", show_header=True)
-    table.add_column("Field", style="cyan", no_wrap=True)
-    table.add_column("Value", style="white", overflow="fold")
+    table = _create_summary_table("DubFlow AI — Text-to-Speech Summary")
 
     if result.transcript_path:
         table.add_row("Transcript JSON", str(result.transcript_path))
@@ -789,15 +791,7 @@ def _run_tts(args: argparse.Namespace, console: Console, err_console: Console) -
 
     paths = get_cache_paths()
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[bold blue]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        TextColumn("[dim]{task.fields[detail]}[/dim]"),
-        TimeElapsedColumn(),
-        console=console,
-    ) as progress:
+    with _create_progress(console) as progress:
         tts_task = progress.add_task("Synthesizing English TTS...", total=100.0, detail="")
 
         def on_tts(event: TTSProgress) -> None:
@@ -834,9 +828,7 @@ def _run_tts(args: argparse.Namespace, console: Console, err_console: Console) -
 
 
 def _render_sync_summary(console: Console, result: SyncResult) -> None:
-    table = Table(title="DubFlow AI — Audio Synchronization Summary", show_header=True)
-    table.add_column("Field", style="cyan", no_wrap=True)
-    table.add_column("Value", style="white", overflow="fold")
+    table = _create_summary_table("DubFlow AI — Audio Synchronization Summary")
 
     table.add_row("Status", result.status)
     table.add_row("Audio Format", f"{result.codec}, {result.sample_rate} Hz, {result.channels} ch")
@@ -866,15 +858,7 @@ def _run_sync(args: argparse.Namespace, console: Console, err_console: Console) 
     source_media_path = Path(args.source_media) if args.source_media else None
     paths = get_cache_paths()
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[bold blue]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        TextColumn("[dim]{task.fields[detail]}[/dim]"),
-        TimeElapsedColumn(),
-        console=console,
-    ) as progress:
+    with _create_progress(console) as progress:
         sync_task = progress.add_task("Synchronizing dubbed audio...", total=100.0, detail="")
 
         def on_sync(event: SyncProgress) -> None:
@@ -915,9 +899,7 @@ def _run_sync(args: argparse.Namespace, console: Console, err_console: Console) 
 
 def _render_export_summary(console: Console, result: ExportResult) -> None:
     val = result.validation
-    table = Table(title="DubFlow AI — Final Video Export Summary", show_header=True)
-    table.add_column("Field", style="cyan", no_wrap=True)
-    table.add_column("Value", style="white", overflow="fold")
+    table = _create_summary_table("DubFlow AI — Final Video Export Summary")
 
     table.add_row("Video Mode", result.video_mode)
     table.add_row("Fallback Used", "yes" if result.fallback_used else "no")
@@ -948,15 +930,7 @@ def _run_export(args: argparse.Namespace, console: Console, err_console: Console
     audio_path = Path(args.audio) if args.audio else None
     paths = get_cache_paths()
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[bold blue]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        TextColumn("[dim]{task.fields[detail]}[/dim]"),
-        TimeElapsedColumn(),
-        console=console,
-    ) as progress:
+    with _create_progress(console) as progress:
         export_task = progress.add_task("Exporting dubbed MP4...", total=100.0, detail="")
 
         def on_export(event: ExportProgress) -> None:
@@ -1026,9 +1000,7 @@ def _render_pipeline_summary(console: Console, result: PipelineResult) -> None:
     lang = result.speech_result.transcription.language_detection
     prob_str = f" ({lang.language_probability:.2%})" if lang.language_probability is not None else ""
 
-    table = Table(title="DubFlow AI — Unified Pipeline Summary", show_header=True)
-    table.add_column("Field", style="cyan", no_wrap=True)
-    table.add_column("Value", style="white", overflow="fold")
+    table = _create_summary_table("DubFlow AI — Unified Pipeline Summary")
 
     table.add_row("Job ID", result.job_id)
     table.add_row("Source URL", result.source_url)
@@ -1057,15 +1029,7 @@ def _execute_pipeline_cli(
     known_job_id: str | None,
     runner_call: object,
 ) -> int:
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[bold blue]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        TextColumn("[dim]{task.fields[detail]}[/dim]"),
-        TimeElapsedColumn(),
-        console=console,
-    ) as progress:
+    with _create_progress(console) as progress:
         pipeline_task = progress.add_task(initial_description, total=100.0, detail="")
 
         def on_progress(event: PipelineProgress) -> None:

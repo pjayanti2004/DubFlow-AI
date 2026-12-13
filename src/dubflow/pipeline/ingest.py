@@ -5,7 +5,12 @@ from __future__ import annotations
 from dubflow.config import CachePaths, get_cache_paths
 from dubflow.pipeline.audio import ExtractionProgressCallback, extract_audio
 from dubflow.pipeline.downloader import ProgressCallback, download_video
-from dubflow.pipeline.metadata import IngestResult, resolve_binary, save_ingest_metadata
+from dubflow.pipeline.metadata import (
+    IngestResult,
+    ingest_metadata_protected_dirs,
+    resolve_binary,
+    save_ingest_metadata,
+)
 
 
 def ingest_youtube_video(
@@ -47,5 +52,9 @@ def ingest_youtube_video(
         audio=audio_meta,
         metadata_path=metadata_path,
     )
-    save_ingest_metadata(result, metadata_path)
+    save_ingest_metadata(
+        result,
+        metadata_path,
+        protected_dirs=ingest_metadata_protected_dirs(paths),
+    )
     return result

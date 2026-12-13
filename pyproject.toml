@@ -14,6 +14,8 @@ dependencies = [
     "edge-tts>=7.0.0",
     "soundfile>=0.13.0",
     "rich>=13.9.0",
+    "numpy>=1.26",
+    "aiohttp>=3.8.0,<4.0.0",
 ]
 
 [project.optional-dependencies]

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from edge_tts.exceptions import NoAudioReceived
 
-from dubflow.config import CachePaths
+from dubflow.config import CachePaths, RuntimeSettings
 from dubflow.pipeline import tts
 from dubflow.pipeline.metadata import MediaProbeError
 from dubflow.pipeline.transcription_models import TranscriptSegment
@@ -369,9 +369,6 @@ def test_synthesize_segments_retries_and_preserves_partial_success_across_rerun(
             attempts_seg1 += 1
             if fail_seg1:
                 raise NoAudioReceived("Simulated Edge TTS failure")
-        if text == "Segment zero." and attempts_seg1 == 0:
-            # Succeed on retry for segment 0 once if desired; keep straightforward here.
-            pass
         out_mp3.write_bytes(b"mp3-ok")
 
     # Run 1: segment 1 fails after retries, segments 0 and 2 succeed and are preserved!
@@ -2792,3 +2789,113 @@ def test_synthesize_from_transcript_json_propagates_ffmpeg_and_ffprobe_bins(
     assert ("ffprobe", None) in resolved
     assert seen_ffmpeg_cmds[-1][0] == "PATH_ffmpeg"
     assert seen_ffprobe_bins[-1] == "PATH_ffprobe"
+
+
+def test_canonical_build_tts_config_fingerprint_preservation_and_cache_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert tts._build_tts_config_fingerprint is tts.build_tts_config_fingerprint
+
+    default_fp = tts.build_tts_config_fingerprint(
+        voice=RuntimeSettings.tts_voice,
+        rate=RuntimeSettings.tts_rate,
+        volume=RuntimeSettings.tts_volume,
+        pitch=RuntimeSettings.tts_pitch,
+        sample_rate=RuntimeSettings.tts_sample_rate,
+        channels=RuntimeSettings.tts_channels,
+    )
+    assert default_fp == "12eca0fb14176b21248224a8cd55345e5df8990225da45f931feda13a51b8c30"
+
+    assert default_fp != tts.build_tts_config_fingerprint(
+        voice="en-GB-RyanNeural",
+        rate=RuntimeSettings.tts_rate,
+        volume=RuntimeSettings.tts_volume,
+        pitch=RuntimeSettings.tts_pitch,
+        sample_rate=RuntimeSettings.tts_sample_rate,
+        channels=RuntimeSettings.tts_channels,
+    )
+    assert default_fp != tts.build_tts_config_fingerprint(
+        voice=RuntimeSettings.tts_voice,
+        rate="+15%",
+        volume=RuntimeSettings.tts_volume,
+        pitch=RuntimeSettings.tts_pitch,
+        sample_rate=RuntimeSettings.tts_sample_rate,
+        channels=RuntimeSettings.tts_channels,
+    )
+    assert default_fp != tts.build_tts_config_fingerprint(
+        voice=RuntimeSettings.tts_voice,
+        rate=RuntimeSettings.tts_rate,
+        volume="+5%",
+        pitch=RuntimeSettings.tts_pitch,
+        sample_rate=RuntimeSettings.tts_sample_rate,
+        channels=RuntimeSettings.tts_channels,
+    )
+    assert default_fp != tts.build_tts_config_fingerprint(
+        voice=RuntimeSettings.tts_voice,
+        rate=RuntimeSettings.tts_rate,
+        volume=RuntimeSettings.tts_volume,
+        pitch="+5Hz",
+        sample_rate=RuntimeSettings.tts_sample_rate,
+        channels=RuntimeSettings.tts_channels,
+    )
+    assert default_fp != tts.build_tts_config_fingerprint(
+        voice=RuntimeSettings.tts_voice,
+        rate=RuntimeSettings.tts_rate,
+        volume=RuntimeSettings.tts_volume,
+        pitch=RuntimeSettings.tts_pitch,
+        sample_rate=16000,
+        channels=RuntimeSettings.tts_channels,
+    )
+    assert default_fp != tts.build_tts_config_fingerprint(
+        voice=RuntimeSettings.tts_voice,
+        rate=RuntimeSettings.tts_rate,
+        volume=RuntimeSettings.tts_volume,
+        pitch=RuntimeSettings.tts_pitch,
+        sample_rate=RuntimeSettings.tts_sample_rate,
+        channels=2,
+    )
+
+    paths = CachePaths(root=tmp_path / "DubFlow_Cache")
+    paths.ensure_dirs()
+    _mock_ffmpeg_and_ffprobe(monkeypatch)
+    synth_calls = 0
+
+    async def fake_lister():
+        return [{"ShortName": RuntimeSettings.tts_voice}]
+
+    async def fake_synth(text: str, voice: str, rate: str, volume: str, pitch: str, out_mp3: Path) -> None:
+        nonlocal synth_calls
+        synth_calls += 1
+        out_mp3.write_bytes(b"mp3-ok")
+
+    segs = [TranscriptSegment(index=0, start=0.0, end=2.0, original_text="O0", english_text="Hello cache.")]
+    ckpt_dir = paths.chunks / "tts_fp_reuse"
+
+    res1 = tts.synthesize_segments(
+        segs,
+        transcript_stem="demo",
+        cache_paths=paths,
+        chunk_checkpoint_dir=ckpt_dir,
+        job_id="tts_fp_reuse",
+        config_fingerprint=default_fp,
+        voice_lister=fake_lister,
+        synthesizer=fake_synth,
+        sleep_fn=lambda _: None,
+    )
+    assert synth_calls == 1
+    assert res1.segments[0].status == "generated"
+
+    # Re-running without explicit config_fingerprint uses build_tts_config_fingerprint and reuses cached WAV/checkpoint.
+    res2 = tts.synthesize_segments(
+        segs,
+        transcript_stem="demo",
+        cache_paths=paths,
+        chunk_checkpoint_dir=ckpt_dir,
+        job_id="tts_fp_reuse",
+        voice_lister=fake_lister,
+        synthesizer=fake_synth,
+        sleep_fn=lambda _: None,
+    )
+    assert synth_calls == 1
+    assert res2.segments[0].status == "cached"
+    assert res2.segments[0].cache_key == res1.segments[0].cache_key

@@ -9,7 +9,6 @@ import pytest
 
 from dubflow.config import CachePaths
 from dubflow.pipeline import audio
-from dubflow.pipeline import audio
 from dubflow.pipeline.audio import (
     AudioExtractionError,
     build_ffmpeg_extract_command,
@@ -315,3 +314,68 @@ def test_extract_audio_validates_temp_before_install_and_preserves_existing_file
 
     assert not (paths.temp / "clip.part.wav").exists()
     assert not (paths.audio / "clip.wav").exists()
+
+
+def test_extract_audio_uses_canonical_progress_parser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dubflow.pipeline import metadata as metadata_mod
+
+    assert audio.parse_ffmpeg_out_time_us is metadata_mod.parse_ffmpeg_out_time_us
+
+    paths = CachePaths(root=tmp_path / "DubFlow_Cache")
+    paths.ensure_dirs()
+    video_path = paths.downloads / "clip.mp4"
+    video_path.write_bytes(b"video-data")
+
+    seen_progress: list[tuple[float, float | None]] = []
+
+    class ProgressPopen:
+        def __init__(self, cmd: list[str], **kwargs: object) -> None:
+            self.returncode = 0
+            Path(cmd[-1]).write_bytes(b"RIFFfakewav")
+            self.stdout = iter(
+                [
+                    "out_time_us=N/A\n",
+                    "out_time_us=bad\n",
+                    "out_time_us=2500000\n",
+                    "out_time_us=7500000\n",
+                    "progress=end\n",
+                ]
+            )
+
+        def communicate(self) -> tuple[str, str]:
+            return ("", "")
+
+    monkeypatch.setattr(subprocess, "Popen", ProgressPopen)
+    monkeypatch.setattr(
+        audio,
+        "probe_media",
+        lambda path, ffprobe_bin=None: {
+            "streams": [
+                {
+                    "codec_type": "audio",
+                    "codec_name": "pcm_s16le",
+                    "sample_rate": "16000",
+                    "channels": 1,
+                    "duration": "10.0",
+                }
+            ],
+            "format": {"duration": "10.0"},
+        },
+    )
+
+    extract_audio(
+        video_path=video_path,
+        cache_paths=paths,
+        expected_duration_seconds=10.0,
+        ffmpeg_bin="ffmpeg",
+        ffprobe_bin="ffprobe",
+        progress_callback=lambda ev: seen_progress.append((ev.processed_seconds, ev.percent)),
+    )
+
+    assert seen_progress == [
+        (2.5, 25.0),
+        (7.5, 75.0),
+        (10.0, 100.0),
+    ]
