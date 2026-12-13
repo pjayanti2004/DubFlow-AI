@@ -1,0 +1,79 @@
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python cache and build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local environment files and secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets/
+
+# Cache and temporary media
+cache/
+tmp/
+temp/
+Temp/
+Chunks/
+*.tmp
+*.temp
+*.part
+*.ytdl
+
+# Downloaded videos and audio
+Downloads/
+Audio/
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.flv
+*.wmv
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.opus
+*.ogg
+*.flac
+
+# AI models and voice packs
+Models/
+models/
+*.onnx
+*.onnx.json
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.gguf
+
+# Generated output videos
+Output/
+output/
+exports/
+
+# Editor / OS metadata
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store

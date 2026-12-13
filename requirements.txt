@@ -1,0 +1,9 @@
+# Core free & open-source dependencies for DubFlow AI
+yt-dlp>=2025.1.15
+faster-whisper>=1.1.0
+edge-tts>=7.0.0
+soundfile>=0.13.0
+rich>=13.9.0
+
+# Testing
+pytest>=8.3.0
