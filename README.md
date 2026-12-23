@@ -46,7 +46,7 @@ flowchart TD
 | **Audio Streaming** | `soundfile>=0.13.0`, `numpy>=1.26` | Chunked WAV reads and 5-second block assembly |
 | **CLI & UI** | `rich>=13.9.0`, `argparse` (stdlib) | CLI parsing, progress bars, summary tables |
 | **Storage & Locking** | Stdlib (`hashlib`, `json`, `tempfile`, `msvcrt`/`fcntl`) | Checkpoints, disk preflight, safe JSON writes, OS locks |
-| **Tests** | `pytest>=8.3.0` | Offline mocked/unit/integration suite (`308` tests) |
+| **Tests** | `pytest>=8.3.0` | Offline mocked/unit/integration suite (`313` tests) |
 
 ---
 
@@ -84,7 +84,7 @@ DubFlow AI/
 │       ├── export_models.py         # Export result models and duration errors
 │       ├── exporter.py              # MP4 muxing, duration checks, ffprobe verification
 │       └── runner.py                # 5-stage resumable runner and OS per-job lock
-└── tests/                           # 13 offline pytest modules (308 passing tests)
+└── tests/                           # 13 offline pytest modules (313 passing tests)
     └── __init__.py
 ```
 
@@ -208,7 +208,7 @@ Stage subcommands accept their relevant `--ffmpeg-bin` / `--ffprobe-bin` overrid
 python -m pytest tests -v
 ```
 
-Verified offline test result: **`308 passed, 0 failed, 0 skipped, 0 warnings`** across `13` modules in `tests/`. Network calls, Whisper models, `yt-dlp`, and FFmpeg subprocesses are mocked, so passing tests verify logic and contracts rather than a live end-to-end media benchmark.
+Verified offline test result: **`313 passed, 0 failed, 0 skipped, 0 warnings`** across `13` modules in `tests/`. Network calls, Whisper models, `yt-dlp`, and FFmpeg subprocesses are mocked, so passing tests verify logic and contracts rather than a live end-to-end media benchmark.
 
 ---
 
@@ -231,9 +231,11 @@ A ~33-minute Hindi documentary (`HzEwM8PEBDU`, container duration `1967.659s`, `
 
 > **Playback QA Note (`RUN1`):** Manual playback QA completed with warnings—translation inaccuracies remained (including numbers, names, and acronyms), approximately 13 seconds of narration were missing, and the limitations below apply.
 
-### Two-Hour Candidate Status (`xWqix6lNao8`)
+### Two-Hour Benchmark Run (`xWqix6lNao8`)
 
-The pre-screened 2-hour candidate (`xWqix6lNao8`, ~`8010s`) **did not complete a live end-to-end benchmark**, so no 2-hour timings, telemetry, or output metrics are reported. Long-video readiness (600s chunking, 5s streaming WAV writes, checkpoints, `30s` TTS receive timeouts, `+15%` disk preflight, and `8010.0s` export precision boundary tests) is verified only through code inspection and the offline `pytest` suite (`308` passing tests).
+A live end-to-end 2-hour benchmark (`xWqix6lNao8`, `8009.561s` / ~2 hr 13 min, `1920x1080` H.264 @ `30/1` FPS, `2,081` final segments) was completed and exported as a playable MP4 (`1,007,483,807` bytes, `stream_copy`, `playable=True`, `8009.561s` container duration) using the **earlier baseline implementation** (prior to the latest ambiguous-chunk offset, long-span alignment, and `45s` look-ahead fixes). That baseline run produced `1,629 ok`, `19 orphan_translation`, and `433 unaligned_empty` segments, with `180` tempo-capped and `180` shifted sync placements (`360` warnings, `0.0s` tail overflow), sequential Edge TTS resume retries, and expected Whisper `small` mistranslations and unaligned narration gaps.
+
+The subsequent alignment and synchronization fixes (`max_lookahead_seconds=45.0`) were validated through offline replay and isolated sensitivity experiments against the cached 2-hour artifacts—recovering `29` multi-slot translations (`63.92s` leading silence reclaimed) and reducing sync tempo caps from `180` to `161` (`853` natural, `603` stretched, `262` shifted, `0` sample overlaps, `0.0s` tail overflow)—alongside the offline `pytest` suite (`313` passing tests). **No fresh live end-to-end 2-hour run or MP4 export has been performed after the latest fixes.**
 
 ---
 
@@ -259,7 +261,7 @@ The pre-screened 2-hour candidate (`xWqix6lNao8`, ~`8010s`) **did not complete a
 
 ## Future Improvements *(Not Currently Implemented)*
 
-- Complete and log a live end-to-end 2-hour benchmark run (`xWqix6lNao8` or equivalent).
+- Run a fresh live end-to-end 2-hour benchmark (and manual playback QA) incorporating the latest alignment and 45s look-ahead fixes.
 - Improve Hindi-to-English accuracy with larger/quantized models or glossary/text-translation normalization for entities, numbers, and acronyms.
 - Add an offline TTS fallback using the reserved `Models\piper` cache directory.
 - Profile and validate optional CUDA/GPU acceleration on constrained VRAM hardware.

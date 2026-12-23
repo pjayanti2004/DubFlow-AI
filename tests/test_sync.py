@@ -1252,3 +1252,279 @@ def test_sync_disk_preflight_and_atomic_preservation_on_failure(
             sync.SyncResult(**{**ok_res.__dict__, "report_path": paths.downloads / "bad.sync.json"}),
             protected_dirs=sync_report_protected_dirs(paths),
         )
+
+
+def test_sync_shift_aware_lookahead_prevents_unnecessary_tempo_capping_and_absorbs_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = CachePaths(root=tmp_path / "DubFlow_Cache")
+    paths.ensure_dirs()
+    tr_path = paths.transcripts / "seg848_lookahead.transcript.json"
+    _write_transcript(tr_path, 16.0)
+
+    seg0_wav = paths.audio / "tts" / "seg848_lookahead" / "seg_0000.wav"
+    seg1_wav = paths.audio / "tts" / "seg848_lookahead" / "seg_0001.wav"
+    seg2_wav = paths.audio / "tts" / "seg848_lookahead" / "seg_0002.wav"
+    seg3_wav = paths.audio / "tts" / "seg848_lookahead" / "seg_0003.wav"
+    _write_pcm_wav(seg0_wav, 6.50)   # 0->2s slot stretched 1.35x -> 4.815s (+2.815s shift into seg1)
+    _write_pcm_wav(seg1_wav, 3.888)  # SEG 848 geometry: 5.0s unshifted window (2->7s) comfortably fits 3.888s
+    _write_pcm_wav(seg2_wav, 2.00)   # 7->10s slot has 1.0s slack
+    _write_pcm_wav(seg3_wav, 1.50)   # 10->16s slot has 4.5s slack, absorbs inherited drift completely
+
+    manifest_path = paths.audio / "tts" / "seg848_lookahead" / "seg848_lookahead.tts.json"
+    _write_manifest(
+        manifest_path,
+        transcript_path=tr_path,
+        segments=[
+            {
+                "segment_index": 0,
+                "original_start": 0.0,
+                "original_end": 2.0,
+                "status": "generated",
+                "audio_path": str(seg0_wav),
+                "duration_seconds": 6.50,
+            },
+            {
+                "segment_index": 1,
+                "original_start": 2.0,
+                "original_end": 7.0,
+                "status": "generated",
+                "audio_path": str(seg1_wav),
+                "duration_seconds": 3.888,
+            },
+            {
+                "segment_index": 2,
+                "original_start": 7.0,
+                "original_end": 10.0,
+                "status": "generated",
+                "audio_path": str(seg2_wav),
+                "duration_seconds": 2.00,
+            },
+            {
+                "segment_index": 3,
+                "original_start": 10.0,
+                "original_end": 16.0,
+                "status": "generated",
+                "audio_path": str(seg3_wav),
+                "duration_seconds": 1.50,
+            },
+        ],
+    )
+
+    monkeypatch.setattr(sync, "supports_filter", lambda bin_path, name: True)
+    real_run = subprocess.run
+
+    def fake_ffmpeg_stretch(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "-filters" in cmd or "-print_format" in cmd:
+            return real_run(cmd, **kwargs)
+        out_path = Path(cmd[-1])
+        in_path = Path(cmd[cmd.index("-i") + 1])
+        af = cmd[cmd.index("-af") + 1]
+        tempo_val = float(af.split("tempo=")[1].split(":")[0])
+        info = sf.info(str(in_path))
+        _write_pcm_wav(out_path, info.duration / tempo_val)
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_ffmpeg_stretch)
+
+    result = synchronize_from_tts_manifest(manifest_path, cache_paths=paths, max_tempo=1.35)
+
+    assert result.failed_count == 0
+    assert result.tempo_capped_count == 1  # only seg0; seg1 is NOT needlessly capped
+    assert result.segments[0].tempo_capped is True
+    assert result.segments[1].action == "shifted_natural"
+    assert result.segments[1].applied_tempo == pytest.approx(1.0)
+    assert result.segments[1].tempo_capped is False
+    assert result.segments[2].action == "shifted_natural"
+    assert result.segments[3].action == "shifted_natural"
+    assert result.tail_overflow_seconds == 0.0
+    for prev_seg, next_seg in zip(result.segments, result.segments[1:]):
+        assert prev_seg.actual_end_sample <= next_seg.actual_start_sample
+
+
+def test_sync_lookahead_handles_zero_strict_window_and_still_caps_genuinely_overlong_clips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = CachePaths(root=tmp_path / "DubFlow_Cache")
+    paths.ensure_dirs()
+    tr_path = paths.transcripts / "neg_window.transcript.json"
+    _write_transcript(tr_path, 22.0)
+
+    seg0_wav = paths.audio / "tts" / "neg_window" / "seg_0000.wav"
+    seg1_wav = paths.audio / "tts" / "neg_window" / "seg_0001.wav"
+    seg2_wav = paths.audio / "tts" / "neg_window" / "seg_0002.wav"
+    seg3_wav = paths.audio / "tts" / "neg_window" / "seg_0003.wav"
+    _write_pcm_wav(seg0_wav, 6.00)  # 0->1.5s stretched 1.35x -> 4.444s (pushes past seg1's 4.0s end!)
+    _write_pcm_wav(seg1_wav, 2.00)  # 1.5->4.0s (2.5s unshifted slot) fits 2.0s cleanly despite negative strict window
+    _write_pcm_wav(seg2_wav, 6.00)  # 4.0->7.0s (3.0s slot) genuinely exceeds 1.35x * 3.0 -> still capped!
+    _write_pcm_wav(seg3_wav, 2.00)  # 7.0->22.0s absorbs drift
+
+    manifest_path = paths.audio / "tts" / "neg_window" / "neg_window.tts.json"
+    _write_manifest(
+        manifest_path,
+        transcript_path=tr_path,
+        segments=[
+            {
+                "segment_index": 0,
+                "original_start": 0.0,
+                "original_end": 1.5,
+                "status": "generated",
+                "audio_path": str(seg0_wav),
+                "duration_seconds": 6.00,
+            },
+            {
+                "segment_index": 1,
+                "original_start": 1.5,
+                "original_end": 4.0,
+                "status": "generated",
+                "audio_path": str(seg1_wav),
+                "duration_seconds": 2.00,
+            },
+            {
+                "segment_index": 2,
+                "original_start": 4.0,
+                "original_end": 7.0,
+                "status": "generated",
+                "audio_path": str(seg2_wav),
+                "duration_seconds": 6.00,
+            },
+            {
+                "segment_index": 3,
+                "original_start": 7.0,
+                "original_end": 22.0,
+                "status": "generated",
+                "audio_path": str(seg3_wav),
+                "duration_seconds": 2.00,
+            },
+        ],
+    )
+
+    monkeypatch.setattr(sync, "supports_filter", lambda bin_path, name: True)
+    real_run = subprocess.run
+
+    def fake_ffmpeg_stretch(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "-filters" in cmd or "-print_format" in cmd:
+            return real_run(cmd, **kwargs)
+        out_path = Path(cmd[-1])
+        in_path = Path(cmd[cmd.index("-i") + 1])
+        af = cmd[cmd.index("-af") + 1]
+        tempo_val = float(af.split("tempo=")[1].split(":")[0])
+        info = sf.info(str(in_path))
+        _write_pcm_wav(out_path, info.duration / tempo_val)
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_ffmpeg_stretch)
+
+    result = synchronize_from_tts_manifest(manifest_path, cache_paths=paths, max_tempo=1.35)
+
+    assert result.failed_count == 0
+    assert result.segments[0].tempo_capped is True
+    assert result.segments[1].action == "shifted_natural"
+    assert result.segments[1].applied_tempo == pytest.approx(1.0)
+    assert result.segments[1].tempo_capped is False
+    assert result.segments[2].tempo_capped is True
+    assert result.segments[2].applied_tempo == pytest.approx(1.35)
+    assert result.tempo_capped_count == 2
+    assert any("Segment 2:" in w and "Required tempo exceeded max" in w for w in result.warnings)
+    assert result.tail_overflow_seconds == 0.0
+    for prev_seg, next_seg in zip(result.segments, result.segments[1:]):
+        assert prev_seg.actual_end_sample <= next_seg.actual_start_sample
+
+
+def test_sync_45s_lookahead_horizon_absorbs_within_45s_and_ignores_beyond_45s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect
+
+    assert inspect.signature(sync._estimate_absorbable_downstream_shift).parameters[
+        "max_lookahead_seconds"
+    ].default == pytest.approx(45.0)
+
+    monkeypatch.setattr(sync, "supports_filter", lambda bin_path, name: True)
+    real_run = subprocess.run
+
+    def fake_ffmpeg_stretch(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "-filters" in cmd or "-print_format" in cmd:
+            return real_run(cmd, **kwargs)
+        out_path = Path(cmd[-1])
+        in_path = Path(cmd[cmd.index("-i") + 1])
+        af = cmd[cmd.index("-af") + 1]
+        tempo_val = float(af.split("tempo=")[1].split(":")[0])
+        info = sf.info(str(in_path))
+        _write_pcm_wav(out_path, info.duration / tempo_val)
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_ffmpeg_stretch)
+
+    def _run_horizon_case(case_name: str, *, slots: list[tuple[float, float, float]], container_dur: float):
+        paths = CachePaths(root=tmp_path / f"cache_{case_name}")
+        paths.ensure_dirs()
+        tr_path = paths.transcripts / f"{case_name}.transcript.json"
+        _write_transcript(tr_path, container_dur)
+
+        manifest_segments = []
+        for idx, (start, end, dur) in enumerate(slots):
+            wav_path = paths.audio / "tts" / case_name / f"seg_{idx:04d}.wav"
+            _write_pcm_wav(wav_path, dur)
+            manifest_segments.append(
+                {
+                    "segment_index": idx,
+                    "original_start": start,
+                    "original_end": end,
+                    "status": "generated",
+                    "audio_path": str(wav_path),
+                    "duration_seconds": dur,
+                }
+            )
+        manifest_path = paths.audio / "tts" / case_name / f"{case_name}.tts.json"
+        _write_manifest(manifest_path, transcript_path=tr_path, segments=manifest_segments)
+        return synchronize_from_tts_manifest(manifest_path, cache_paths=paths, max_tempo=1.35)
+
+    # 1) Pause at dt = +36.0s (38.0 - 2.0 <= 45.0s) absorbs +1.0s shift without stretching seg1.
+    within_res = _run_horizon_case(
+        "within_45s",
+        slots=[
+            (0.0, 2.0, 4.05),   # caps at 1.35x -> 3.0s (+1.0s shift into seg1)
+            (2.0, 8.0, 5.50),   # unshifted=6.0s, strict=5.0s; borrows downstream pause to stay 1.0x
+            (8.0, 18.0, 10.0),
+            (18.0, 28.0, 10.0),
+            (28.0, 38.0, 10.0),
+            (38.0, 48.0, 2.00),  # +36.0s from seg1 start: 8.0s slack inside 45s horizon
+        ],
+        container_dur=48.0,
+    )
+    assert within_res.failed_count == 0
+    assert within_res.tempo_capped_count == 1
+    assert within_res.segments[0].tempo_capped is True
+    assert within_res.segments[1].action == "shifted_natural"
+    assert within_res.segments[1].applied_tempo == pytest.approx(1.0)
+    assert within_res.segments[1].tempo_capped is False
+    assert within_res.segments[5].action == "shifted_natural"
+    assert within_res.tail_overflow_seconds == 0.0
+    for prev_seg, next_seg in zip(within_res.segments, within_res.segments[1:]):
+        assert prev_seg.actual_end_sample <= next_seg.actual_start_sample
+
+    # 2) Pause at dt = +48.0s (50.0 - 2.0 > 45.0s) is outside the 45s horizon: seg1 catches up gently.
+    beyond_res = _run_horizon_case(
+        "beyond_45s",
+        slots=[
+            (0.0, 2.0, 4.05),   # caps at 1.35x -> 3.0s (+1.0s shift into seg1)
+            (2.0, 8.0, 5.50),   # unshifted=6.0s, strict=5.0s -> stretches ~1.10x to recover shift cleanly
+            (8.0, 18.0, 10.0),
+            (18.0, 28.0, 10.0),
+            (28.0, 38.0, 10.0),
+            (38.0, 50.0, 12.0),
+            (50.0, 60.0, 2.00),  # +48.0s from seg1 start: outside 45s horizon
+        ],
+        container_dur=60.0,
+    )
+    assert beyond_res.failed_count == 0
+    assert beyond_res.tempo_capped_count == 1  # seg0 remains capped; seg1 stays well below 1.35x
+    assert beyond_res.segments[0].tempo_capped is True
+    assert beyond_res.segments[1].action == "stretched_and_shifted"
+    assert beyond_res.segments[1].applied_tempo == pytest.approx(1.10, abs=0.01)
+    assert beyond_res.segments[1].tempo_capped is False
+    assert all(s.action == "placed_natural" and s.shift_seconds == 0.0 for s in beyond_res.segments[2:])
+    assert beyond_res.tail_overflow_seconds == 0.0
+    for prev_seg, next_seg in zip(beyond_res.segments, beyond_res.segments[1:]):
+        assert prev_seg.actual_end_sample <= next_seg.actual_start_sample

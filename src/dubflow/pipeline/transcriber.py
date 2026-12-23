@@ -1091,7 +1091,10 @@ def transcribe_audio_chunks(
                 # If earlier speech chunks used a different tentative low-confidence language,
                 # re-transcribe only those chunks using the reliably locked language.
                 if ambiguous_chunks and audio_path.exists():
+                    slice_delta = 0
                     for amb_idx, amb_off, amb_dur, amb_lang, seg_start_pos, seg_end_pos in ambiguous_chunks:
+                        adj_start = seg_start_pos + slice_delta
+                        adj_end = seg_end_pos + slice_delta
                         if amb_lang != locked_language:
                             re_raw = _retranscribe_chunk_slice(
                                 audio_path,
@@ -1126,7 +1129,8 @@ def transcribe_audio_chunks(
                                         translation_status="pending",
                                     )
                                 )
-                            segments[seg_start_pos:seg_end_pos] = re_segs
+                            segments[adj_start:adj_end] = re_segs
+                            slice_delta += len(re_segs) - (adj_end - adj_start)
                             if (
                                 chunk_checkpoint_dir is not None
                                 and resolved_job_id

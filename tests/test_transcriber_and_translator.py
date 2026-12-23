@@ -1650,3 +1650,168 @@ def test_prebuilt_engine_decoder_overrides_propagate_to_translation_and_preserve
             engine=MinimalBilingualFake(),
             no_repeat_ngram_size=5,
         )
+
+
+def test_ambiguous_chunk_retranscription_adjusts_slice_offsets_across_multiple_chunks(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    paths = CachePaths(root=tmp_path / "DubFlow_Cache")
+    paths.ensure_dirs()
+    wav_path = paths.audio / "multi_ambiguous_lock.wav"
+    _write_wav(wav_path, seconds=10.0)
+    ckpt_dir = paths.chunks / "multi_ambig_job"
+
+    seen_calls: list[tuple[int, str | None]] = []
+
+    class MultiAmbiguousModel:
+        def __init__(self) -> None:
+            self.seq = 0
+
+        def transcribe(self, samples, **kwargs):
+            self.seq += 1
+            lang = kwargs.get("language")
+            seen_calls.append((self.seq, lang))
+            if self.seq == 1:
+                assert lang is None
+                return iter([FakeSegment(0.1, 0.8, "ambig-0")]), FakeInfo("en", 0.30)
+            if self.seq == 2:
+                assert lang is None
+                return iter([FakeSegment(0.2, 0.9, "keep-hi-1")]), FakeInfo("hi", 0.35)
+            if self.seq == 3:
+                assert lang is None
+                return (
+                    iter([FakeSegment(0.1, 0.6, "ambig-2a"), FakeSegment(0.7, 1.5, "ambig-2b")]),
+                    FakeInfo("ur", 0.32),
+                )
+            if self.seq == 4:
+                assert lang is None
+                return (
+                    iter([FakeSegment(0.1, 0.7, "lock-3a"), FakeSegment(0.8, 1.5, "lock-3b")]),
+                    FakeInfo("hi", 0.95),
+                )
+            if self.seq == 5:
+                # Re-transcription of chunk 0: grows from 1 -> 3 segments (+2 shift)
+                assert lang == "hi"
+                return (
+                    iter(
+                        [
+                            FakeSegment(0.1, 0.5, "re-0a"),
+                            FakeSegment(0.6, 1.1, "re-0b"),
+                            FakeSegment(1.2, 1.7, "re-0c"),
+                        ]
+                    ),
+                    FakeInfo("hi", 0.95),
+                )
+            if self.seq == 6:
+                # Chunk 1 ("hi") matched locked language so skipped; this re-transcribes chunk 2 (2 -> 1 segment)
+                assert lang == "hi"
+                return iter([FakeSegment(0.2, 1.4, "re-2-only")]), FakeInfo("hi", 0.95)
+            assert lang == "hi"
+            return iter([FakeSegment(0.2, 1.0, f"post-{self.seq}")]), FakeInfo("hi", 0.95)
+
+    engine = WhisperEngine(
+        model_size="small",
+        cache_paths=paths,
+        model_factory=lambda *a, **k: MultiAmbiguousModel(),
+    )
+    chunks = list(iter_audio_chunks(wav_path, max_chunk_seconds=2))
+    assert len(chunks) >= 5
+    res = transcribe_audio_chunks(
+        chunks,
+        audio_path=wav_path,
+        total_duration_seconds=10.0,
+        engine=engine,
+        chunk_checkpoint_dir=ckpt_dir,
+        job_id="multi_ambig_job",
+        source_identity="src_multi_ambig",
+        config_fingerprint="fp_multi_ambig",
+    )
+
+    trailing_count = len(chunks) - 4
+    expected_calls = [
+        (1, None),
+        (2, None),
+        (3, None),
+        (4, None),
+        (5, "hi"),
+        (6, "hi"),
+    ] + [(7 + i, "hi") for i in range(trailing_count)]
+    assert res.language_detection.language == "hi"
+    assert seen_calls == expected_calls
+
+    expected_texts = [
+        "re-0a",
+        "re-0b",
+        "re-0c",
+        "keep-hi-1",
+        "re-2-only",
+        "lock-3a",
+        "lock-3b",
+    ] + [f"post-{7 + i}" for i in range(trailing_count)]
+    assert [s.original_text for s in res.segments] == expected_texts
+    assert [s.index for s in res.segments] == list(range(len(expected_texts)))
+
+    expected_starts = [
+        round(chunks[0].offset_seconds + 0.1, 3),
+        round(chunks[0].offset_seconds + 0.6, 3),
+        round(chunks[0].offset_seconds + 1.2, 3),
+        round(chunks[1].offset_seconds + 0.2, 3),
+        round(chunks[2].offset_seconds + 0.2, 3),
+        round(chunks[3].offset_seconds + 0.1, 3),
+        round(chunks[3].offset_seconds + 0.8, 3),
+    ] + [round(chunks[4 + i].offset_seconds + 0.2, 3) for i in range(trailing_count)]
+    assert [s.start for s in res.segments] == expected_starts
+
+    cp0 = json.loads((ckpt_dir / "transcribe_chunk_0000.json").read_text(encoding="utf-8"))
+    cp2 = json.loads((ckpt_dir / "transcribe_chunk_0002.json").read_text(encoding="utf-8"))
+    assert cp0["detected_language"] == "hi"
+    assert [seg["original_text"] for seg in cp0["segments"]] == ["re-0a", "re-0b", "re-0c"]
+    assert cp2["detected_language"] == "hi"
+    assert [seg["original_text"] for seg in cp2["segments"]] == ["re-2-only"]
+
+
+def test_reclaim_empty_slots_recovers_long_multi_segment_spans_and_preserves_pauses() -> None:
+    from dubflow.pipeline.transcription_models import TranscriptSegment, TranslationSegment
+
+    # 1) Documented SEG 1507-1509 scenario: 2.0s + 3.0s + 3.0s covered by one 8.5s translation.
+    orig_1507 = [
+        TranscriptSegment(index=1507, start=5798.56, end=5800.56, original_text="अणुबम"),
+        TranscriptSegment(index=1508, start=5800.56, end=5803.56, original_text="के लिए"),
+        TranscriptSegment(index=1509, start=5803.56, end=5806.56, original_text="पोखरण चुना गया"),
+    ]
+    tx_1507 = [
+        TranslationSegment(index=1373, start=5797.65, end=5806.15, text="Pokhran was chosen for the atomic bomb tests."),
+    ]
+    aligned_1507 = align_translations_to_segments(orig_1507, tx_1507)
+    assert aligned_1507[0].english_text == "Pokhran was chosen for the atomic bomb tests."
+    assert aligned_1507[0].translation_status == "ok"
+    assert aligned_1507[1].translation_status == "unaligned_empty"
+    assert aligned_1507[2].translation_status == "unaligned_empty"
+
+    # 2) More than 2 preceding short ASR slots inside a single long translation span.
+    orig_many = [
+        TranscriptSegment(index=i, start=float(i * 2), end=float((i + 1) * 2), original_text=f"part-{i}")
+        for i in range(5)
+    ]
+    tx_many = [
+        TranslationSegment(index=0, start=0.2, end=9.8, text="One continuous five-slot narration sentence."),
+    ]
+    aligned_many = align_translations_to_segments(orig_many, tx_many)
+    assert aligned_many[0].english_text == "One continuous five-slot narration sentence."
+    assert aligned_many[0].translation_status == "ok"
+    assert all(aligned_many[i].translation_status == "unaligned_empty" for i in range(1, 5))
+
+    # 3) Genuine preceding pause / partial tail overlap (SEG 890 pattern) must NOT be reclaimed.
+    orig_pause = [
+        TranscriptSegment(index=0, start=3353.86, end=3357.86, original_text="पहले की बात"),
+        TranscriptSegment(index=1, start=3357.86, end=3363.09, original_text="अगला वाक्य"),
+    ]
+    tx_pause = [
+        TranslationSegment(index=0, start=3356.09, end=3363.09, text="The next full narration starts later."),
+    ]
+    aligned_pause = align_translations_to_segments(orig_pause, tx_pause)
+    assert aligned_pause[0].translation_status == "unaligned_empty"
+    assert aligned_pause[1].english_text == "The next full narration starts later."
+    assert aligned_pause[1].translation_status == "ok"

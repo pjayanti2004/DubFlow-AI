@@ -65,6 +65,7 @@ _MIDPOINT_SNAP_MAX_DISTANCE_SECONDS = 1.0
 _MIDPOINT_SNAP_MAX_EDGE_GAP_SECONDS = 0.5
 _RECLAIM_MIN_ORIG_COVERAGE = 0.65
 _RECLAIM_MIN_TRANS_COVERAGE = 0.28
+_RECLAIM_MIN_LONG_SPAN_OVERLAP_SECONDS = 1.0
 _RECLAIM_MAX_LEADING_SLACK_SECONDS = 0.75
 
 
@@ -268,9 +269,17 @@ def _can_reclaim_empty_slot(candidate_o: TranscriptSegment, first_t: Translation
     t_dur = max(first_t.end - first_t.start, 1e-6)
     o_cov = ov / o_dur
     t_cov = ov / t_dur
-    if o_cov < _RECLAIM_MIN_ORIG_COVERAGE or t_cov < _RECLAIM_MIN_TRANS_COVERAGE:
+    if o_cov < _RECLAIM_MIN_ORIG_COVERAGE:
         return False
     if first_t.start > candidate_o.start + _RECLAIM_MAX_LEADING_SLACK_SECONDS:
+        return False
+    # Allow reclaiming long multi-segment spans even when each short ASR piece covers < 28%
+    # of the translation duration, provided overlap is substantial or the slot starts inside it.
+    if (
+        t_cov < _RECLAIM_MIN_TRANS_COVERAGE
+        and ov < _RECLAIM_MIN_LONG_SPAN_OVERLAP_SECONDS
+        and candidate_o.start < first_t.start
+    ):
         return False
     return True
 

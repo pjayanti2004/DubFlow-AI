@@ -700,6 +700,36 @@ def _stream_wav_into_output(
     return written
 
 
+def _estimate_absorbable_downstream_shift(
+    manifest_segments: list[_ManifestSegment],
+    next_active_starts: list[float],
+    *,
+    start_pos: int,
+    max_shift: float,
+    origin_time: float,
+    max_lookahead_seconds: float = 45.0,
+) -> float:
+    """Estimate how much inherited shift upcoming downstream pauses can absorb."""
+    if max_shift <= 0.0 or start_pos >= len(manifest_segments):
+        return 0.0
+    cumulative_slack = 0.0
+    peak_slack = 0.0
+    for idx in range(start_pos, len(manifest_segments)):
+        future_seg = manifest_segments[idx]
+        if future_seg.status == "skipped_empty":
+            continue
+        if (future_seg.original_start - origin_time) > max_lookahead_seconds:
+            break
+        future_slot_end = next_active_starts[idx]
+        future_slot_dur = future_slot_end - future_seg.original_start
+        cumulative_slack += future_slot_dur - max(0.0, future_seg.duration_seconds)
+        if cumulative_slack > peak_slack:
+            peak_slack = cumulative_slack
+            if peak_slack >= max_shift:
+                return max_shift
+    return max(0.0, peak_slack)
+
+
 def synchronize_from_tts_manifest(
     tts_manifest_path: Path,
     *,
@@ -857,10 +887,21 @@ def synchronize_from_tts_manifest(
 
                 # Dynamic timeline recalculation from updated cursor after any shift.
                 placement_start = max(seg.original_start, timeline_cursor)
+                raw_shift = max(0.0, placement_start - seg.original_start)
                 shifted = placement_start > (seg.original_start + 1e-6)
-                shift_seconds = round(max(0.0, placement_start - seg.original_start), 3)
+                shift_seconds = round(raw_shift, 3)
 
-                available_window = max(0.0, next_active_starts[pos - 1] - placement_start)
+                slot_end = next_active_starts[pos - 1]
+                unshifted_window = max(0.0, slot_end - seg.original_start)
+                raw_window = slot_end - placement_start
+                absorbable_shift = _estimate_absorbable_downstream_shift(
+                    manifest_segments,
+                    next_active_starts,
+                    start_pos=pos,
+                    max_shift=raw_shift,
+                    origin_time=seg.original_start,
+                )
+                available_window = max(0.0, min(unshifted_window, raw_window + absorbable_shift))
                 applied_tempo = 1.0
                 tempo_capped = False
                 stretch_filter: str | None = None
